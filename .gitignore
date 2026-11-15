@@ -36,5 +36,6 @@ backups/
 .coverage
 htmlcov/
 *.log
+benchmark-results/
 .DS_Store
 Thumbs.db

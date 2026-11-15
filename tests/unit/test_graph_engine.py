@@ -1,3 +1,4 @@
+import time
 from datetime import UTC, datetime, timedelta
 
 from app.domain.graph_engine import build_networkx_graph, find_attack_paths, verify_reachability
@@ -824,3 +825,145 @@ def test_tight_max_candidates_does_not_starve_low_confidence_crown_jewel_in_stru
     )
     assert len(out_weighted.paths) == 1
     assert out_weighted.paths[0].target_node_id == "decoy"
+
+
+def test_reachability_status_and_witness_align_with_confirmed_mode_constraints() -> None:
+    now = datetime.now(UTC)
+    nodes = [
+        GraphNode(NodeKind.ASSET, "web", "web", is_external_entry=True),
+        GraphNode(NodeKind.ASSET, "app", "app"),
+        GraphNode(NodeKind.ASSET, "db", "db", criticality="critical"),
+    ]
+    # Edge with default uncorroborated preconditions (network_reachable is unknown)
+    edges = [
+        GraphEdge(
+            "e_web_app",
+            NodeKind.ASSET,
+            "web",
+            NodeKind.ASSET,
+            "app",
+            RelationType.CONNECTS_TO,
+            FactKind.OBSERVED_FACT,
+            0.9,
+            now,
+            edge_metadata={},
+        ),
+        GraphEdge(
+            "e_app_db",
+            NodeKind.ASSET,
+            "app",
+            NodeKind.ASSET,
+            "db",
+            RelationType.CONNECTS_TO,
+            FactKind.OBSERVED_FACT,
+            0.9,
+            now,
+            edge_metadata={},
+        ),
+    ]
+    graph, _ = build_networkx_graph(nodes, edges)
+
+    # 1. When allow_unknown_preconditions=False and no confirmed route exists:
+    strict_c = PathSearchConstraints(
+        start_node_keys=["asset:web"],
+        target_node_keys=["asset:db"],
+        max_hops=5,
+        allow_unknown_preconditions=False,
+    )
+    strict_paths = find_attack_paths(graph, strict_c)
+    assert strict_paths.paths == []
+    strict_v = verify_reachability(graph, strict_c)
+    # Status and witnesses must reflect the requested model constraints without discrepancy
+    assert strict_v.status == "NO_REACHABILITY_WITHIN_MODEL"
+    assert strict_v.confirmed_reachable_unbounded is False
+    assert strict_v.confirmed_reachable_within_max_hops is False
+    assert strict_v.witness_path_node_keys == []
+    assert strict_v.witness_path_edge_ids == []
+    # Possible routes and conditional witness IDs remain visible for diagnostics
+    assert strict_v.reachable_unbounded is True
+    assert strict_v.conditional_witness_edge_ids == ["e_web_app", "e_app_db"]
+
+    # 2. When explicit network reachability is attached:
+    edges[0].edge_metadata["network_reachable"] = True
+    edges[1].edge_metadata["network_reachable"] = True
+    confirmed_graph, _ = build_networkx_graph(nodes, edges)
+    confirmed_paths = find_attack_paths(confirmed_graph, strict_c)
+    assert len(confirmed_paths.paths) == 1
+    assert confirmed_paths.paths[0].hop_count == 2
+    confirmed_v = verify_reachability(confirmed_graph, strict_c)
+    assert confirmed_v.status == "REACHABLE_PATH_EXISTS"
+    assert confirmed_v.confirmed_reachable_unbounded is True
+    assert confirmed_v.confirmed_reachable_within_max_hops is True
+    assert confirmed_v.witness_path_edge_ids == ["e_web_app", "e_app_db"]
+
+    # 3. When max_hops is too small for the confirmed path:
+    short_strict_c = PathSearchConstraints(
+        start_node_keys=["asset:web"],
+        target_node_keys=["asset:db"],
+        max_hops=1,
+        allow_unknown_preconditions=False,
+    )
+    short_paths = find_attack_paths(confirmed_graph, short_strict_c)
+    assert short_paths.paths == []
+    short_v = verify_reachability(confirmed_graph, short_strict_c)
+    assert short_v.status == "REACHABLE_OUTSIDE_HOP_LIMIT"
+    assert short_v.confirmed_reachable_unbounded is True
+    assert short_v.confirmed_reachable_within_max_hops is False
+
+
+def test_astar_goal_directed_tie_breaking_avoids_shallow_fringe_timeout() -> None:
+    now = datetime.now(UTC)
+    num_nodes = 300
+    nodes = [
+        GraphNode(
+            NodeKind.ASSET,
+            f"n{i}",
+            f"N{i}",
+            criticality="critical" if i == num_nodes - 1 else "medium",
+            is_external_entry=(i == 0),
+            is_crown_jewel=(i == num_nodes - 1),
+        )
+        for i in range(num_nodes)
+    ]
+    edges: list[GraphEdge] = []
+    k = 0
+    for i in range(num_nodes):
+        for off in (1, 2, 5, 11, 23):
+            if i + off < num_nodes:
+                edges.append(
+                    GraphEdge(
+                        f"e{k}",
+                        NodeKind.ASSET,
+                        f"n{i}",
+                        NodeKind.ASSET,
+                        f"n{i+off}",
+                        RelationType.CONNECTS_TO,
+                        FactKind.OBSERVED_FACT,
+                        0.9,
+                        now,
+                        edge_metadata={"network_reachable": True},
+                    )
+                )
+                k += 1
+
+    graph, _ = build_networkx_graph(nodes, edges, as_of=now)
+    constraints = PathSearchConstraints(
+        start_node_keys=["asset:n0"],
+        target_node_keys=[f"asset:n{num_nodes - 1}"],
+        algorithm=AlgorithmType.DIJKSTRA,
+        max_hops=50,
+        max_candidates=50,
+        top_k=5,
+        timeout_seconds=5.0,
+        allow_unknown_preconditions=False,
+    )
+    t0 = time.perf_counter()
+    out = find_attack_paths(graph, constraints)
+    search_ms = (time.perf_counter() - t0) * 1000.0
+
+    # With goal-directed tie-breaking, A* reaches the goal in < 500ms rather than timing out.
+    assert search_ms < 1000.0
+    assert len(out.paths) == 5
+    assert out.truncation_reason in (None, "max_candidates_reached")
+    assert out.truncation_reason != "timeout_exceeded"
+    assert out.paths[0].hop_count <= 20
