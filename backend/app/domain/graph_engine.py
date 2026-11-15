@@ -75,6 +75,7 @@ class ReachabilityVerification:
     examined_nodes: int = 0
     examined_edges: int = 0
     max_hops: int = 0
+    confirmed_reachable_within_max_hops: bool = False
     method: str = "multi_source_bfs"
 
 
@@ -519,8 +520,8 @@ def verify_reachability(
         hop_limit=None,
     )
     (
-        _,
-        bounded_edges,
+        bounded_possible_nodes,
+        bounded_possible_edges,
         _,
         bounded_examined_nodes,
         bounded_examined_edges,
@@ -533,7 +534,7 @@ def verify_reachability(
         hop_limit=constraints.max_hops,
     )
     (
-        _,
+        confirmed_nodes,
         confirmed_edges,
         _,
         confirmed_examined_nodes,
@@ -546,13 +547,60 @@ def verify_reachability(
         allow_unknown_preconditions=False,
         hop_limit=None,
     )
-    reachable = bool(possible_targets)
-    bounded_reachable = bool(bounded_targets)
+    (
+        bounded_confirmed_nodes,
+        bounded_confirmed_edges,
+        _,
+        bounded_confirmed_examined_nodes,
+        bounded_confirmed_examined_edges,
+        bounded_confirmed_targets,
+        bounded_confirmed_complete,
+    ) = _bfs_reachability_witness(
+        graph,
+        constraints,
+        allow_unknown_preconditions=False,
+        hop_limit=constraints.max_hops,
+    )
+
+    possible_reachable = bool(possible_targets)
+    possible_bounded_reachable = bool(bounded_targets)
     confirmed_reachable = bool(confirmed_targets)
-    complete = possible_complete and bounded_complete and confirmed_complete
-    if reachable and bounded_reachable:
+    confirmed_bounded_reachable = bool(bounded_confirmed_targets)
+    complete = (
+        possible_complete
+        and bounded_complete
+        and confirmed_complete
+        and bounded_confirmed_complete
+    )
+
+    if constraints.allow_unknown_preconditions:
+        active_reachable = possible_reachable
+        active_bounded_reachable = possible_bounded_reachable
+        active_witness_nodes = (
+            bounded_possible_nodes if possible_bounded_reachable else possible_nodes
+        )
+        active_witness_edges = (
+            bounded_possible_edges if possible_bounded_reachable else possible_edges
+        )
+        active_targets = (
+            bounded_targets if possible_bounded_reachable else possible_targets
+        )
+    else:
+        active_reachable = confirmed_reachable
+        active_bounded_reachable = confirmed_bounded_reachable
+        active_witness_nodes = (
+            bounded_confirmed_nodes if confirmed_bounded_reachable else confirmed_nodes
+        )
+        active_witness_edges = (
+            bounded_confirmed_edges if confirmed_bounded_reachable else confirmed_edges
+        )
+        active_targets = (
+            bounded_confirmed_targets if confirmed_bounded_reachable else confirmed_targets
+        )
+
+    if active_reachable and active_bounded_reachable:
         status = "REACHABLE_PATH_EXISTS"
-    elif reachable:
+    elif active_reachable:
         status = "REACHABLE_OUTSIDE_HOP_LIMIT"
     elif not complete:
         status = "INDETERMINATE"
@@ -560,19 +608,30 @@ def verify_reachability(
         status = "NO_REACHABILITY_WITHIN_MODEL"
 
     return ReachabilityVerification(
-        reachable_unbounded=reachable,
-        reachable_within_max_hops=bounded_reachable,
+        reachable_unbounded=possible_reachable,
+        reachable_within_max_hops=possible_bounded_reachable,
         confirmed_reachable_unbounded=confirmed_reachable,
         complete=complete,
         status=status,
-        witness_path_node_keys=possible_nodes,
-        witness_path_edge_ids=possible_edges,
+        witness_path_node_keys=active_witness_nodes,
+        witness_path_edge_ids=active_witness_edges,
         conditional_witness_edge_ids=conditional_edges,
         confirmed_witness_edge_ids=confirmed_edges,
-        reachable_target_keys=possible_targets,
-        examined_nodes=max(examined_nodes, bounded_examined_nodes, confirmed_examined_nodes),
-        examined_edges=max(examined_edges, bounded_examined_edges, confirmed_examined_edges),
+        reachable_target_keys=active_targets,
+        examined_nodes=max(
+            examined_nodes,
+            bounded_examined_nodes,
+            confirmed_examined_nodes,
+            bounded_confirmed_examined_nodes,
+        ),
+        examined_edges=max(
+            examined_edges,
+            bounded_examined_edges,
+            confirmed_examined_edges,
+            bounded_confirmed_examined_edges,
+        ),
         max_hops=constraints.max_hops,
+        confirmed_reachable_within_max_hops=confirmed_bounded_reachable,
     )
 
 
@@ -669,9 +728,21 @@ def find_attack_paths(
                 queue.append((nxt_key, [*path_keys, nxt_key], [*edge_seq, edge_obj], next_caps))
     else:
         # Deterministic goal-directed A* best-first simple-path enumeration (exact admissible lower bound)
-        # Heap tuple places monotonic push_seq immediately after key_tie so frozensets/lists are never compared.
+        # Heap tuple: (f_score, rem_cost, new_cost, hop_len, key_tie, push_seq, path_keys, edge_seq, cap_state)
+        # When f_score is equal across paths, min-heap breaks ties by lowest remaining cost (rem_cost),
+        # directing search towards the goal rather than combinatorially expanding shallow fringes.
         heap: list[
-            tuple[float, float, int, tuple[str, ...], int, list[str], list[GraphEdge], frozenset[str]]
+            tuple[
+                float,
+                float,
+                float,
+                int,
+                tuple[str, ...],
+                int,
+                list[str],
+                list[GraphEdge],
+                frozenset[str],
+            ]
         ] = []
         push_seq = 0
         for sk in start_keys:
@@ -682,7 +753,10 @@ def find_attack_paths(
                     f_init = round(float(dist_to_target[sk]), 6)
                     init_caps = initial_capabilities_for_node(start_node)
                     push_seq += 1
-                    heapq.heappush(heap, (f_init, 0.0, 0, (sk,), push_seq, [sk], [], init_caps))
+                    heapq.heappush(
+                        heap,
+                        (f_init, f_init, 0.0, 0, (sk,), push_seq, [sk], [], init_caps),
+                    )
 
         while heap:
             if time.perf_counter() > deadline:
@@ -696,7 +770,7 @@ def find_attack_paths(
                 truncation_reason = "max_candidates_reached"
                 break
 
-            _, cost, hop_len, key_tie, _, path_keys, edge_seq, cap_state = heapq.heappop(heap)
+            _, _, cost, hop_len, key_tie, _, path_keys, edge_seq, cap_state = heapq.heappop(heap)
             curr_key = path_keys[-1]
 
             if curr_key in target_set and hop_len > 0:
@@ -743,6 +817,7 @@ def find_attack_paths(
                     heap,
                     (
                         f_score,
+                        round(float(rem_cost), 6),
                         new_cost,
                         hop_len + 1,
                         new_tie,
